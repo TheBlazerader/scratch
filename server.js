@@ -195,7 +195,7 @@ function requestOverWisp(url, req, manager, validatedAddress) {
     if (url.protocol === "https:") {
       agent = new https.Agent({ keepAlive: false });
       agent.createConnection = (options, callback) => {
-        manager.openTunnel(validatedAddress || url.hostname.replace(/^\[|\]$/g, ""), port).then(tunnel => {
+        manager.openTunnel(url.hostname.replace(/^\[|\]$/g, ""), port).then(tunnel => {
           const secure = tls.connect({
             socket: tunnel,
             servername: net.isIP(url.hostname) ? undefined : url.hostname,
@@ -209,7 +209,7 @@ function requestOverWisp(url, req, manager, validatedAddress) {
     } else {
       agent = new http.Agent({ keepAlive: false });
       agent.createConnection = (_options, callback) => {
-        manager.openTunnel(validatedAddress || url.hostname.replace(/^\[|\]$/g, ""), port).then(tunnel => callback(null, tunnel)).catch(callback);
+        manager.openTunnel(url.hostname.replace(/^\[|\]$/g, ""), port).then(tunnel => callback(null, tunnel)).catch(callback);
         return undefined;
       };
     }
@@ -260,7 +260,7 @@ async function fetchTarget(startUrl, req) {
       let usedTransport = "direct";
       if (transportMode !== "direct" && wispManager.configured) {
         try {
-          response = await requestOverWisp(safeUrl, req, wispManager, validated.address);
+          response = await requestOverWisp(safeUrl, req, wispManager);
           usedTransport = "wisp";
         } catch (wispError) {
           if (transportMode === "wisp") throw wispError;
