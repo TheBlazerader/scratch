@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("node:crypto");
 const dns = require("node:dns").promises;
 const net = require("node:net");
 const ipaddr = require("ipaddr.js");
@@ -9,6 +10,8 @@ const PORT = process.env.PORT || 3000;
 const ACCESS_KEY = process.env.PROXY_KEY;
 const MAX_BYTES = 8 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 15000;
+const SESSION_TTL_MS = 60 * 60 * 1000;
+const sessions = new Map();
 
 if (!ACCESS_KEY || ACCESS_KEY.length < 20) {
   console.error("Set PROXY_KEY to a random secret of at least 20 characters.");
@@ -16,6 +19,17 @@ if (!ACCESS_KEY || ACCESS_KEY.length < 20) {
 }
 
 app.disable("x-powered-by");
+app.set("trust proxy", 1);
+
+// The static frontend may be hosted separately (for example, on GitHub Pages).
+// No cookies or credentialed CORS are used; access is controlled by short-lived sessions.
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "x-proxy-key");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
 app.use(express.static("public", { index: "index.html" }));
 
 function isPublicAddress(address) {
@@ -55,8 +69,9 @@ async function validateTarget(input) {
   return url;
 }
 
-function proxyPath(target) {
-  return "/browse/" + Buffer.from(target.href).toString("base64url");
+function proxyPath(target, backendBase, session) {
+  const encoded = Buffer.from(target.href).toString("base64url");
+  return `${backendBase}/browse/${encoded}?session=${encodeURIComponent(session)}`;
 }
 
 function decodeProxyPath(token) {
@@ -72,7 +87,7 @@ function decodeProxyPath(token) {
   return target;
 }
 
-function rewriteUrl(value, baseUrl) {
+function rewriteUrl(value, baseUrl, backendBase, session) {
   if (!value) return value;
   const trimmed = value.trim();
   if (!trimmed || trimmed.startsWith("#") ||
@@ -80,22 +95,22 @@ function rewriteUrl(value, baseUrl) {
   try {
     const absolute = new URL(trimmed, baseUrl);
     if (!["http:", "https:"].includes(absolute.protocol)) return value;
-    return proxyPath(absolute);
+    return proxyPath(absolute, backendBase, session);
   } catch {
     return value;
   }
 }
 
-function rewriteCss(css, baseUrl) {
+function rewriteCss(css, baseUrl, backendBase, session) {
   // Rewrite common CSS url(...) and @import "..." references.
   return css
     .replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi, (match, quote, url) =>
-      `url("${rewriteUrl(url, baseUrl).replace(/"/g, "%22")}")`)
+      `url("${rewriteUrl(url, baseUrl, backendBase, session).replace(/"/g, "%22")}")`)
     .replace(/@import\s+(['"])(.*?)\1/gi, (match, quote, url) =>
-      `@import "${rewriteUrl(url, baseUrl)}"`);
+      `@import "${rewriteUrl(url, baseUrl, backendBase, session)}"`);
 }
 
-function rewriteHtml(html, baseUrl) {
+function rewriteHtml(html, baseUrl, backendBase, session) {
   const $ = cheerio.load(html, { decodeEntities: false });
 
   // Remove active elements that could escape the isolated preview context.
@@ -109,26 +124,26 @@ function rewriteHtml(html, baseUrl) {
   $("*").each((_, element) => {
     for (const attr of attributes) {
       const value = $(element).attr(attr);
-      if (value) $(element).attr(attr, rewriteUrl(value, baseUrl));
+      if (value) $(element).attr(attr, rewriteUrl(value, baseUrl, backendBase, session));
     }
     for (const attr of ["srcset", "imagesrcset"]) {
       const value = $(element).attr(attr);
       if (value) {
         const rewritten = value.split(",").map(part => {
           const bits = part.trim().split(/\s+/);
-          bits[0] = rewriteUrl(bits[0], baseUrl);
+          bits[0] = rewriteUrl(bits[0], baseUrl, backendBase, session);
           return bits.join(" ");
         }).join(", ");
         $(element).attr(attr, rewritten);
       }
     }
     if ($(element).is("[style]")) {
-      $(element).attr("style", rewriteCss($(element).attr("style"), baseUrl));
+      $(element).attr("style", rewriteCss($(element).attr("style"), baseUrl, backendBase, session));
     }
   });
 
   $("style").each((_, el) => {
-    $(el).text(rewriteCss($(el).text(), baseUrl));
+    $(el).text(rewriteCss($(el).text(), baseUrl, backendBase, session));
   });
 
   // Make ordinary links and forms stay inside the proxy.
@@ -174,14 +189,28 @@ async function fetchTarget(startUrl, req) {
   throw new Error("Unable to follow destination.");
 }
 
-app.get("/browse/:token", async (req, res) => {
+app.post("/session", (req, res) => {
   if (req.get("x-proxy-key") !== ACCESS_KEY) {
-    return res.status(401).send("Unauthorized. Return to the proxy home page.");
+    return res.status(401).send("Incorrect proxy access key.");
+  }
+  const session = crypto.randomBytes(32).toString("base64url");
+  sessions.set(session, Date.now() + SESSION_TTL_MS);
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ session, expiresInSeconds: Math.floor(SESSION_TTL_MS / 1000) });
+});
+
+app.get("/browse/:token", async (req, res) => {
+  const session = req.query.session;
+  const expiresAt = typeof session === "string" ? sessions.get(session) : undefined;
+  if (!expiresAt || expiresAt < Date.now()) {
+    if (session) sessions.delete(session);
+    return res.status(401).send("Session expired. Return to the proxy page and try again.");
   }
 
   try {
     const target = decodeProxyPath(req.params.token);
     const { response, safeUrl } = await fetchTarget(target, req);
+    const backendBase = `${req.protocol}://${req.get("host")}`;
 
     const type = response.headers.get("content-type") || "application/octet-stream";
     const declaredLength = Number(response.headers.get("content-length") || 0);
@@ -208,7 +237,7 @@ app.get("/browse/:token", async (req, res) => {
         "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; " +
         "img-src * data: blob:; media-src * data: blob:; " +
         "connect-src * data: blob:; frame-src *; object-src 'none';");
-      return res.send(rewriteHtml(text, safeUrl.href));
+      return res.send(rewriteHtml(text, safeUrl.href, backendBase, session));
     }
 
     if (/text\/css/i.test(type)) {
@@ -217,7 +246,7 @@ app.get("/browse/:token", async (req, res) => {
         return res.status(413).send("This stylesheet exceeds the 8 MB testing limit.");
       }
       res.setHeader("Content-Type", type);
-      return res.send(rewriteCss(text, safeUrl.href));
+      return res.send(rewriteCss(text, safeUrl.href, backendBase, session));
     }
 
     // Stream other assets with a hard byte cap.

@@ -26,6 +26,7 @@
   </header>
   <main>
     <form class="bar" id="form">
+      <input id="backend" type="url" placeholder="https://your-service.onrender.com" aria-label="Render backend URL" required>
       <input id="address" type="text" placeholder="https://example.com" autocomplete="url" required>
       <input id="key" type="password" placeholder="Proxy access key" autocomplete="off" required>
       <button type="submit">Go</button>
@@ -34,12 +35,25 @@
     <div class="frame-wrap">
       <iframe id="viewer" title="Proxied website" sandbox="allow-scripts allow-forms allow-popups allow-downloads"></iframe>
     </div>
-    <p class="note">This is not a full browser engine. Some sites may not work because of logins, complex JavaScript, streaming, WebSockets, anti-bot systems, or cross-origin restrictions. Only use it with sites you are allowed to access. Do not share your proxy URL or access key.</p>
+    <p class="note">Enter the base URL of your deployed Render backend above. The backend URL is saved in this browser; your access key is not saved. This is not a full browser engine. Some sites may not work because of logins, complex JavaScript, streaming, WebSockets, anti-bot systems, or cross-origin restrictions. Only use it with sites you are allowed to access. Do not share your proxy URL or access key.</p>
   </main>
   <script>
     const form = document.getElementById("form");
+    const backend = document.getElementById("backend");
     const address = document.getElementById("address");
     const key = document.getElementById("key");
+
+    backend.value = localStorage.getItem("proxyBackend") || "";
+    backend.addEventListener("change", () => {
+      try {
+        const url = new URL(backend.value.trim());
+        if (url.protocol !== "https:" && url.hostname !== "localhost") throw new Error();
+        backend.value = url.origin;
+        localStorage.setItem("proxyBackend", url.origin);
+      } catch {
+        status.textContent = "Enter a valid Render service URL, such as https://your-service.onrender.com.";
+      }
+    });
     const viewer = document.getElementById("viewer");
     const status = document.getElementById("status");
 
@@ -57,17 +71,34 @@
         return;
       }
 
-      status.textContent = "Loading…";
+      let backendUrl;
+      try {
+        backendUrl = new URL(backend.value.trim());
+        if (backendUrl.protocol !== "https:" && backendUrl.hostname !== "localhost") {
+          throw new Error();
+        }
+      } catch {
+        status.textContent = "Enter your Render service URL, such as https://your-service.onrender.com.";
+        return;
+      }
+
+      status.textContent = "Connecting…";
       viewer.src = "about:blank";
       try {
-        const token = btoa(unescape(encodeURIComponent(parsed.href)))
-          .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-        const response = await fetch("/browse/" + token, {
+        localStorage.setItem("proxyBackend", backendUrl.origin);
+        const sessionResponse = await fetch(backendUrl.origin + "/session", {
+          method: "POST",
           headers: { "x-proxy-key": key.value }
         });
+        if (!sessionResponse.ok) throw new Error(await sessionResponse.text());
+        const { session } = await sessionResponse.json();
+
+        const token = btoa(unescape(encodeURIComponent(parsed.href)))
+          .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+        const response = await fetch(backendUrl.origin + "/browse/" + token + "?session=" + encodeURIComponent(session));
         if (!response.ok) throw new Error(await response.text());
-        const html = await response.text();
-        viewer.srcdoc = html;
+        const pageHtml = await response.text();
+        viewer.srcdoc = pageHtml;
         status.textContent = "Page loaded. Some website features may be unavailable.";
       } catch (err) {
         status.textContent = "Could not load page: " + err.message;

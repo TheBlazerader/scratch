@@ -1,6 +1,6 @@
 # Personal Browsing Proxy
 
-A best-effort website preview proxy designed for a private Render deployment.
+A best-effort website preview proxy with a frontend that can be hosted separately (for example, on GitHub Pages) and a Node.js backend hosted on Render.
 
 ## What it does
 
@@ -17,7 +17,7 @@ This is not a full browser engine or a universal proxy. Complex sites may fail d
 
 The preview is sandboxed in an iframe, but this is still experimental software. Keep the service private, use a strong secret, and only access sites you are authorized to use.
 
-## Deploy to Render
+## Deploy the backend to Render
 
 1. Create a GitHub repository and upload all files while preserving the folder structure.
 2. In Render, choose **New → Web Service** and connect the repository.
@@ -29,6 +29,15 @@ The preview is sandboxed in an iframe, but this is still experimental software. 
 5. Deploy.
 
 Render supplies `PORT` automatically.
+
+## Optional: host the frontend on GitHub Pages
+
+1. Keep the Node.js backend deployed on Render; GitHub Pages cannot run `server.js`.
+2. The project includes a `docs/index.html` copy of the frontend. In your GitHub repository settings, enable **Pages** and choose the `main` branch with the `/docs` folder as the publishing source.
+3. Open the GitHub Pages site. In the first field, enter your Render service base URL, such as `https://your-service.onrender.com`.
+4. Enter the destination website and your `PROXY_KEY`, then select **Go**.
+
+The frontend creates a short-lived session with the Render backend. The access key is not saved in the page or sent in resource URLs. Sessions expire after one hour. The backend currently allows cross-origin requests so a separate Pages site can connect; keep the access key private.
 
 ## Run locally
 
