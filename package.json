@@ -4,11 +4,16 @@
   "private": true,
   "description": "A personal, best-effort web browsing proxy for Render",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
     "cheerio": "^1.0.0",
     "express": "^5.1.0",
-    "ipaddr.js": "^2.2.0"
+    "ipaddr.js": "^2.2.0",
+    "ws": "^8.18.3"
   }
 }

@@ -2,6 +2,11 @@ const express = require("express");
 const crypto = require("node:crypto");
 const dns = require("node:dns").promises;
 const net = require("node:net");
+const http = require("node:http");
+const https = require("node:https");
+const tls = require("node:tls");
+const { Readable } = require("node:stream");
+const { WispEndpointManager } = require("./wisp");
 const ipaddr = require("ipaddr.js");
 const cheerio = require("cheerio");
 
@@ -12,6 +17,9 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 15000;
 const SESSION_TTL_MS = 60 * 60 * 1000;
 const sessions = new Map();
+const WISP_AUTH_TOKEN = process.env.WISP_AUTH_TOKEN || "";
+const wispManager = new WispEndpointManager((process.env.WISP_ENDPOINTS || "").split(/[\r\n,;]+/).filter(Boolean), WISP_AUTH_TOKEN);
+const transportMode = ["auto", "direct", "wisp"].includes(process.env.PROXY_TRANSPORT) ? process.env.PROXY_TRANSPORT : "auto";
 
 if (!ACCESS_KEY || ACCESS_KEY.length < 20) {
   console.error("Set PROXY_KEY to a random secret of at least 20 characters.");
@@ -27,6 +35,7 @@ app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "x-proxy-key");
+  res.setHeader("Access-Control-Expose-Headers", "X-Proxy-Transport");
   if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
@@ -66,7 +75,7 @@ async function validateTarget(input) {
   if (!records.length || records.some(r => !isPublicAddress(r.address))) {
     throw new Error("Private or non-public network destinations are blocked.");
   }
-  return url;
+  return { url, address: records[0].address };
 }
 
 function proxyPath(target, backendBase, session) {
@@ -178,10 +187,63 @@ function rewriteHtml(html, baseUrl, backendBase, session) {
   return $.html();
 }
 
+function requestOverWisp(url, req, manager, validatedAddress) {
+  return new Promise(async (resolve, reject) => {
+    const protocol = url.protocol === "https:" ? https : http;
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    let agent;
+    if (url.protocol === "https:") {
+      agent = new https.Agent({ keepAlive: false });
+      agent.createConnection = (options, callback) => {
+        manager.openTunnel(validatedAddress || url.hostname.replace(/^\[|\]$/g, ""), port).then(tunnel => {
+          const secure = tls.connect({
+            socket: tunnel,
+            servername: net.isIP(url.hostname) ? undefined : url.hostname,
+            ALPNProtocols: ["http/1.1"]
+          });
+          secure.once("secureConnect", () => callback(null, secure));
+          secure.once("error", callback);
+        }).catch(callback);
+        return undefined;
+      };
+    } else {
+      agent = new http.Agent({ keepAlive: false });
+      agent.createConnection = (_options, callback) => {
+        manager.openTunnel(validatedAddress || url.hostname.replace(/^\[|\]$/g, ""), port).then(tunnel => callback(null, tunnel)).catch(callback);
+        return undefined;
+      };
+    }
+
+    const headers = {
+      "user-agent": "PersonalTestingProxy/1.0",
+      "accept": req.get("accept") || "*/*",
+      "accept-language": req.get("accept-language") || "en-US,en;q=0.8",
+      "connection": "close",
+      "accept-encoding": "identity"
+    };
+    if (req.get("range")) headers.range = req.get("range");
+    const request = protocol.request(url, { method: req.method === "HEAD" ? "HEAD" : "GET", headers, agent }, incoming => {
+      const responseHeaders = new Headers();
+      for (const [name, value] of Object.entries(incoming.headers)) {
+        if (value !== undefined) responseHeaders.set(name, Array.isArray(value) ? value.join(", ") : String(value));
+      }
+      const body = incoming.statusCode === 204 || incoming.statusCode === 304 || req.method === "HEAD"
+        ? null : Readable.toWeb(incoming);
+      incoming.once("end", () => agent.destroy());
+      resolve(new Response(body, { status: incoming.statusCode || 502, statusText: incoming.statusMessage, headers: responseHeaders }));
+    });
+    const timer = setTimeout(() => request.destroy(new Error("Wisp request timed out.")), FETCH_TIMEOUT_MS);
+    request.once("close", () => clearTimeout(timer));
+    request.once("error", error => { clearTimeout(timer); agent.destroy(); reject(error); });
+    request.end();
+  });
+}
+
 async function fetchTarget(startUrl, req) {
   let current = startUrl;
   for (let hop = 0; hop <= 5; hop++) {
-    const safeUrl = await validateTarget(current);
+    const validated = await validateTarget(current);
+    const safeUrl = validated.url;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
@@ -194,12 +256,32 @@ async function fetchTarget(startUrl, req) {
       // Forward only a small allowlist; do not forward host, cookies or auth.
       if (req.get("range")) headers.range = req.get("range");
 
-      const response = await fetch(safeUrl, {
-        method: req.method === "HEAD" ? "HEAD" : "GET",
-        headers,
-        redirect: "manual",
-        signal: controller.signal
-      });
+      let response;
+      let usedTransport = "direct";
+      if (transportMode !== "direct" && wispManager.configured) {
+        try {
+          response = await requestOverWisp(safeUrl, req, wispManager, validated.address);
+          usedTransport = "wisp";
+        } catch (wispError) {
+          if (transportMode === "wisp") throw wispError;
+          console.warn("Wisp transport failed; using direct backend fetch:", wispError.message);
+          response = await fetch(safeUrl, {
+            method: req.method === "HEAD" ? "HEAD" : "GET",
+            headers,
+            redirect: "manual",
+            signal: controller.signal
+          });
+          usedTransport = "direct-fallback";
+        }
+      } else {
+        if (transportMode === "wisp") throw new Error("Wisp transport is selected but WISP_ENDPOINTS is not configured.");
+        response = await fetch(safeUrl, {
+          method: req.method === "HEAD" ? "HEAD" : "GET",
+          headers,
+          redirect: "manual",
+          signal: controller.signal
+        });
+      }
 
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get("location");
@@ -208,7 +290,7 @@ async function fetchTarget(startUrl, req) {
         current = new URL(location, safeUrl).href;
         continue;
       }
-      return { response, safeUrl };
+      return { response, safeUrl, transport: usedTransport };
     } finally {
       clearTimeout(timeout);
     }
@@ -236,7 +318,7 @@ app.get("/browse/:token", async (req, res) => {
 
   try {
     const target = decodeProxyPath(req.params.token);
-    const { response, safeUrl } = await fetchTarget(target, req);
+    const { response, safeUrl, transport } = await fetchTarget(target, req);
     const backendBase = `${req.protocol}://${req.get("host")}`;
 
     const type = response.headers.get("content-type") || "application/octet-stream";
@@ -253,6 +335,7 @@ app.get("/browse/:token", async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
     res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Proxy-Transport", transport);
 
     if (/text\/html/i.test(type)) {
       const text = await response.text();
@@ -303,6 +386,10 @@ app.get("/browse/:token", async (req, res) => {
 });
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
+app.get("/transport", (req, res) => {
+  if (req.get("x-proxy-key") !== ACCESS_KEY) return res.sendStatus(401);
+  res.json({ mode: transportMode, wisp: wispManager.status(), fallback: transportMode === "auto" });
+});
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Personal browsing proxy listening on ${PORT}`);

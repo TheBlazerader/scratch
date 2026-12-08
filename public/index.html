@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Scratch</title>
+  <title>Personal Browsing Proxy</title>
   <style>
     *{box-sizing:border-box}body{margin:0;background:#101827;color:#eef2ff;font:15px system-ui, sans-serif}
     header{padding:22px 5%;background:#192438;border-bottom:1px solid #344158}
@@ -33,7 +33,7 @@
   </header>
   <main>
     <form class="bar" id="form">
-      <input id="backend" type="url" placeholder="https://your-service.onrender.com" aria-label="Render backend URL" required>
+      <input id="backend" type="url" placeholder="https://YOUR-BROWSING-PROXY.onrender.com" aria-label="Render backend URL" required>
       <input id="address" type="text" placeholder="https://example.com" autocomplete="url" required>
       <input id="key" type="password" placeholder="Proxy access key" autocomplete="off" required>
       <button type="submit">Go</button>
@@ -43,7 +43,7 @@
     <div class="frame-wrap">
       <iframe id="viewer" title="Proxied website" sandbox="allow-scripts allow-forms allow-popups allow-downloads"></iframe>
     </div>
-    <p class="note">Enter the base URL of your deployed Render backend above. The backend URL is saved in this browser; your access key is not saved. This is not a full browser engine. Some sites may not work because of logins, complex JavaScript, streaming, WebSockets, anti-bot systems, or cross-origin restrictions. Only use it with sites you are allowed to access. Do not share your proxy URL or access key.</p>
+    <p class="note">Enter the base URL of your deployed Render backend above. The backend URL is saved in this browser; your access key is not saved. Optional Wisp transport can be enabled by the backend operator with authorized Wisp servers. It adds a TCP tunnel, not a full browser engine or Chrome-fingerprint TLS. Some sites may still fail because of logins, complex JavaScript, streaming, browser APIs, WebSockets, anti-bot systems, or cross-origin restrictions. Only use it with sites you are allowed to access. Do not share your proxy URL or access key.</p>
   </main>
   <script>
     const form = document.getElementById("form");
@@ -87,9 +87,11 @@
         .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
       const response = await fetch(activeBackend + "/browse/" + token + "?session=" + encodeURIComponent(activeSession));
       if (!response.ok) throw new Error(await response.text());
-      viewer.srcdoc = await response.text();
+      const page = await response.text();
+      viewer.srcdoc = page;
       address.value = parsed.href;
-      status.textContent = "Page loaded. Some website features may be unavailable.";
+      const route = response.headers.get("x-proxy-transport");
+      status.textContent = "Page loaded" + (route ? " via " + route.replaceAll("-", " ") : "") + ". Some website features may be unavailable.";
     }
 
     // Keep link navigation on the GitHub Pages frontend, not the Render host.
