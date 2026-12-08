@@ -37,7 +37,7 @@ Render supplies `PORT` automatically.
 3. Open the GitHub Pages site. In the first field, enter your Render service base URL, such as `https://your-service.onrender.com`.
 4. Enter the destination website and your `PROXY_KEY`, then select **Go**.
 
-The frontend creates a short-lived session with the Render backend. The access key is not saved in the page or sent in resource URLs. Sessions expire after one hour. The backend currently allows cross-origin requests so a separate Pages site can connect; keep the access key private.
+The frontend creates a short-lived session with the Render backend. The access key is not saved in the page or sent in resource URLs. Sessions expire after one hour. The backend currently allows cross-origin requests so a separate Pages site can connect; keep the access key private. Ordinary link clicks in the preview are intercepted and loaded into the preview by the GitHub Pages frontend, so the top-level page stays on GitHub Pages instead of navigating to the Render service. Fullscreen mode keeps the URL fields and Exit fullscreen control visible; Escape also exits fullscreen.
 
 ## Run locally
 

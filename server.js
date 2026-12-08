@@ -146,8 +146,35 @@ function rewriteHtml(html, baseUrl, backendBase, session) {
     $(el).text(rewriteCss($(el).text(), baseUrl, backendBase, session));
   });
 
-  // Make ordinary links and forms stay inside the proxy.
-  $("a[href]").attr("referrerpolicy", "no-referrer");
+  // Preserve real destinations so the parent can navigate without exposing
+  // the Render URL in the browser's top-level address bar.
+  $("a[href]").each((_, el) => {
+    const original = $(el).attr("href");
+    if (original) {
+      try {
+        const destination = new URL(original, baseUrl);
+        if (["http:", "https:"].includes(destination.protocol)) {
+          $(el).attr("data-proxy-destination", destination.href);
+        }
+      } catch {}
+    }
+    $(el).attr("referrerpolicy", "no-referrer");
+  });
+
+  // The sandboxed iframe can ask its parent to load a link in the preview.
+  $("body").append(`<script>
+    (() => {
+      document.addEventListener("click", event => {
+        const link = event.target && event.target.closest
+          ? event.target.closest("a[data-proxy-destination]") : null;
+        if (!link || event.defaultPrevented || event.button !== 0 ||
+            event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        parent.postMessage({ type: "proxy-navigate", destination: link.getAttribute("data-proxy-destination") }, "*");
+      }, true);
+    })();
+  <\/script>`);
+
   return $.html();
 }
 
